@@ -156,7 +156,7 @@ public class Winapp2Tests : IDisposable
     {
         var all = Winapp2.Parse(Winapp2.Builtin);
         var first = all.FindIndex(r => r.Key == "Кэш шейдеров DirectX");
-        var added = all.Skip(first).Where(r => !r.ComponentStore).ToList();
+        var added = all.Skip(first).TakeWhile(r => !r.ComponentStore).ToList();
         Assert.Equal(20, added.Count);
         var n = 0;
         foreach (var rule in added)
@@ -303,9 +303,9 @@ public class Winapp2Tests : IDisposable
         Assert.Equal(2, Winapp2.ExpandVars(@"%ProgramFiles%\X").Count());
 
     [Fact]
-    public void UpstreamFile_ParsesFully()
+    public async Task UpstreamFile_ParsesFully()
     {
-        if (!File.Exists(Winapp2.IniPath)) Winapp2.Download().GetAwaiter().GetResult();
+        if (!File.Exists(Winapp2.IniPath)) await Winapp2.Download();
         var text = File.ReadAllText(Winapp2.IniPath);
         var rules = Winapp2.Parse(text);
         var headers = text.Split('\n').Count(l => l.TrimStart().StartsWith('['));

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Enumeration;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -47,6 +48,7 @@ public sealed class CleanRule : System.ComponentModel.INotifyPropertyChanged
     /// <summary>Queued or being walked right now; the row shows an ellipsis instead of a size.</summary>
     public bool Scanning { get => _scanning; set { _scanning = value; Raise(nameof(SizeText)); } }
     public List<Leftover> Found { get; set; } = new();
+    internal IReadOnlyList<string> IgnoredPaths { get; set; } = [];
     public long Size { get => _size; set { _size = value; Raise(nameof(SizeText)); } }
     public long Count { get; set; }
     public string SizeText => Analyzed ? Sys.Size(Size) : Scanning ? "…" : "";
@@ -219,9 +221,8 @@ public static partial class Winapp2
         FileKey1=%ProgramData%\USOShared\Logs|*.log;*.etl|RECURSE
         [Устаревшие компоненты обновлений]
         Section=Windows
-        Warning=установленные обновления нельзя будет удалить, DISM работает несколько минут
         ComponentStore=1
-        """;
+        """ + "\n" + AdditionalRules;
 
     static readonly string Local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     static readonly string Pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
@@ -285,8 +286,10 @@ public static partial class Winapp2
                     if (val.EndsWith(" Web Browser", StringComparison.OrdinalIgnoreCase))
                         r.Product = val[..^" Web Browser".Length];
                     r.Category = val.Equals("Games", StringComparison.OrdinalIgnoreCase) ? L.T("Игры")
+                        : val == "Development" ? L.T("Разработка")
                         : val.EndsWith(" Web Browser", StringComparison.OrdinalIgnoreCase) ? L.T("Браузеры") : val; // the browser is in the rule name
                     break;
+                case "product": r.Product = val; break;
                 case "langsecref" when r.Category == "": r.Category = L.T(LangSec.GetValueOrDefault(val, "Браузеры")); break; // i18n: keep
                 case "default": r.DefaultOn = val == "1"; break;
                 case "recyclebin": r.RecycleBin = val == "1"; break;
@@ -341,12 +344,19 @@ public static partial class Winapp2
         var rules = Parse(Builtin);
         if (File.Exists(IniPath)) rules.AddRange(Parse(File.ReadAllText(IniPath)));
         var saved = File.Exists(CheckedPath) ? File.ReadAllLines(CheckedPath).ToHashSet() : null;
-        rules = DeduplicateRules(rules.AsParallel().AsOrdered().Where(Applies)); // ~4000 detections, mostly disk probes
+        // Several sections of a product share one detection path. Never keep results across reloads.
+        var files = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var keys = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        rules = DeduplicateRules(rules.AsParallel().AsOrdered().Where(r =>
+            Applies(r, path => files.GetOrAdd(path, DetectPath), key => keys.GetOrAdd(key, DetectKey))));
+        var icons = new Dictionary<string, ImageSource?>(StringComparer.OrdinalIgnoreCase);
         foreach (var r in rules)
         {
-            r.Checked = saved == null ? r.DefaultOn : saved.Contains(r.Key) || saved.Contains(r.Name); // older versions saved the shown name
+            r.Checked = !r.ComponentStore && (saved == null ? r.DefaultOn : saved.Contains(r.Key) || saved.Contains(r.Name)); // older versions saved the shown name
             var exe = r.DetectFile.Where(d => d.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)).SelectMany(ExpandVars).FirstOrDefault(File.Exists);
-            if (exe != null) r.Icon = Inventory.LoadIcon(exe);
+            if (exe == null) continue;
+            if (!icons.TryGetValue(exe, out var icon)) icons[exe] = icon = Inventory.LoadIcon(exe);
+            r.Icon = icon;
         }
         return rules;
     }
@@ -359,21 +369,40 @@ public static partial class Winapp2
             "Microsoft DirectX Shader Cache" => "Кэш шейдеров DirectX", // i18n: keep (stable keys)
             "NVIDIA Shader Cache" => "Кэш шейдеров NVIDIA", // i18n: keep
             "Intel Shader Cache" => "Кэш шейдеров Intel", // i18n: keep
+            "Microsoft NuGet Package Cache" => "HTTP-кэш NuGet", // i18n: keep
             _ => r.Key
         };
         return rules.DistinctBy(Key, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    static string ObjectId(Leftover l) => l.Kind + "\0" + l.Path.TrimEnd('\\') + "\0" + l.ValueName;
+    // File paths have no NUL. Keep the existing string for the common case instead of copying every path.
+    static string ObjectId(Leftover l) => l.Kind == "Файл" ? l.Path.TrimEnd('\\') // i18n: keep
+        : l.Kind + "\0" + l.Path.TrimEnd('\\') + "\0" + l.ValueName;
 
     /// <summary>Rules can overlap (including the community database). Count each selected object only once.</summary>
     internal static (long Size, long Count) Totals(IEnumerable<CleanRule> rules)
     {
-        var list = rules.Where(r => r.Analyzed).ToList();
-        var objects = list.Where(r => !r.RecycleBin && !r.ComponentStore).SelectMany(r => r.Found)
-            .Where(l => l.Checked && l.Kind != "Папка").DistinctBy(ObjectId, StringComparer.OrdinalIgnoreCase).ToList(); // i18n: keep
-        var special = list.Where(r => r.RecycleBin || r.ComponentStore).DistinctBy(r => (r.RecycleBin, r.ComponentStore)).ToList();
-        return (objects.Sum(l => l.Size) + special.Sum(r => r.Size), objects.Count + special.Sum(r => r.Count));
+        long size = 0, count = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var special = new HashSet<(bool, bool)>();
+        foreach (var r in rules)
+        {
+            if (!r.Analyzed) continue;
+            if (r.RecycleBin || r.ComponentStore)
+            {
+                if (!special.Add((r.RecycleBin, r.ComponentStore))) continue;
+                size += r.Size;
+                count += r.Count;
+                continue;
+            }
+            foreach (var item in r.Found)
+            {
+                if (!item.Checked || item.Kind == "Папка" || !seen.Add(ObjectId(item))) continue; // i18n: keep
+                size += item.Size;
+                count++;
+            }
+        }
+        return (size, count);
     }
 
     public static void SaveChecked(IEnumerable<CleanRule> rules) =>
@@ -394,10 +423,14 @@ public static partial class Winapp2
     }
 
     /// <summary>No detection keys = always applies; otherwise any Detect key or DetectFile path must exist.</summary>
-    public static bool Applies(CleanRule r) =>
+    public static bool Applies(CleanRule r) => Applies(r, DetectPath, DetectKey);
+
+    static bool DetectKey(string key) => Reg.Exists(Reg.Normalize(key));
+    static bool DetectPath(string path) => ExpandVars(path).Any(p => Glob(p, true).Count != 0);
+
+    static bool Applies(CleanRule r, Func<string, bool> file, Func<string, bool> key) =>
         r.RecycleBin || r.ComponentStore || r.Detect.Count + r.DetectFile.Count == 0
-        || r.Detect.Any(d => Reg.Exists(Reg.Normalize(d)))
-        || r.DetectFile.Any(d => ExpandVars(d).Any(p => Glob(p, true).Any()));
+        || r.Detect.Any(key) || r.DetectFile.Any(file);
 
     /// <summary>Expands winapp2 variables; multi-valued ones (%ProgramFiles%) produce several paths.</summary>
     public static IEnumerable<string> ExpandVars(string s)
@@ -413,33 +446,42 @@ public static partial class Winapp2
     private static partial Regex VarRx();
 
     /// <summary>Existing directories (and files, if asked) matching a path with * or ? in any segment.</summary>
-    public static List<string> Glob(string pattern, bool files = false)
+    public static List<string> Glob(string pattern, bool files = false, CancellationToken ct = default)
     {
-        var parts = pattern.TrimEnd('\\').Split('\\', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0 || !parts[0].EndsWith(':')) return new();
-        var cur = new List<string> { parts[0] + "\\" };
-        for (var i = 1; i < parts.Length && cur.Count > 0; i++)
+        ct.ThrowIfCancellationRequested();
+        pattern = pattern.TrimEnd('\\');
+        if (pattern.Length < 2 || !char.IsAsciiLetter(pattern[0]) || pattern[1] != ':' || pattern.Length > 2 && pattern[2] != '\\') return [];
+        if (pattern.Length == 2) pattern += "\\";
+        // Probe a literal path once. Most DetectFile and FileKey paths have no wildcards.
+        var wildcard = pattern.AsSpan().IndexOfAny('*', '?');
+        if (wildcard < 0) return (files ? Path.Exists(pattern) : Directory.Exists(pattern)) ? [pattern] : [];
+        var split = pattern.LastIndexOf('\\', wildcard);
+        var cur = new List<string> { pattern[..(split + 1)] };
+        var parts = pattern[(split + 1)..].Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < parts.Length && cur.Count != 0; i++)
         {
             var seg = parts[i];
             var last = i == parts.Length - 1 && files;
-            cur = cur.SelectMany(d => Children(d, seg, last)).ToList();
+            var next = new List<string>();
+            foreach (var dir in cur)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (seg.AsSpan().IndexOfAny('*', '?') < 0)
+                {
+                    var path = Path.Combine(dir, seg);
+                    if (last ? Path.Exists(path) : Directory.Exists(path)) next.Add(path);
+                    continue;
+                }
+                try
+                {
+                    var entries = last ? Directory.EnumerateFileSystemEntries(dir, seg, Shallow) : Directory.EnumerateDirectories(dir, seg, Shallow);
+                    foreach (var entry in entries) { ct.ThrowIfCancellationRequested(); next.Add(entry); }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
+            }
+            cur = next;
         }
-        return parts.Length == 1 ? cur.Where(Directory.Exists).ToList() : cur;
-    }
-
-    static IEnumerable<string> Children(string dir, string seg, bool files)
-    {
-        if (seg.IndexOfAny(new[] { '*', '?' }) < 0)
-        {
-            var p = Path.Combine(dir, seg);
-            return Directory.Exists(p) || files && File.Exists(p) ? new[] { p } : Array.Empty<string>();
-        }
-        try
-        {
-            var entries = files ? Directory.EnumerateFileSystemEntries(dir, "*", Shallow) : Directory.EnumerateDirectories(dir, "*", Shallow);
-            return entries.Where(e => FileSystemName.MatchesSimpleExpression(seg, Path.GetFileName(e))).ToList();
-        }
-        catch { return Array.Empty<string>(); }
+        return cur;
     }
 
     /// <summary>ExcludeKey: "FILE|dir\|name;name" or "PATH|dir\|pattern" (anything below dir). REG excludes are ignored.</summary>
@@ -465,15 +507,46 @@ public static partial class Winapp2
     public static List<string> LoadIgnore() =>
         File.Exists(IgnorePath) ? File.ReadAllLines(IgnorePath).Select(l => l.Trim()).Where(l => l != "" && !l.StartsWith(';')).ToList() : new();
 
+    static bool Ignored(string path, IReadOnlyList<string> ignore)
+    {
+        for (var i = 0; i < ignore.Count; i++)
+        {
+            var parent = ignore[i].AsSpan().TrimEnd('\\');
+            if (path.AsSpan().StartsWith(parent, StringComparison.OrdinalIgnoreCase)
+                && (path.Length == parent.Length || path[parent.Length] == '\\')) return true;
+        }
+        return false;
+    }
+
     /// <summary>Never remove a variable root itself (%Temp%, %WinDir%...), only what's inside.</summary>
-    static bool IsRoot(string dir) =>
-        dir.TrimEnd('\\').Length <= 3 || Vars.Values.SelectMany(v => v).Any(v => v.TrimEnd('\\').Equals(dir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
+    static readonly HashSet<string> Roots = Vars.Values.SelectMany(v => v).Select(v => v.TrimEnd('\\')).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    static bool IsRoot(string dir) => dir.TrimEnd('\\').Length <= 3 || Roots.Contains(dir.TrimEnd('\\'));
+
+    // Enumeration skips links below its root, but literal FileKey paths can themselves cross a junction.
+    static bool IsPlainDirectory(string dir, HashSet<string>? safe = null)
+    {
+        if (safe?.Contains(dir) == true) return true;
+        if (Path.GetDirectoryName(dir) is { } parent && !IsPlainDirectory(parent, safe)) return false;
+        if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return false;
+        safe?.Add(dir);
+        return true;
+    }
+
+    static bool Matches(string[] patterns, ReadOnlySpan<char> name)
+    {
+        foreach (var pattern in patterns)
+            if (pattern == "*" || FileSystemName.MatchesSimpleExpression(pattern, name)) return true;
+        return false;
+    }
 
     /// <summary>Fills Found/Size/Count, then flags the rule analyzed, so a row reading it mid-walk never sees half a list.
     /// A cancelled walk throws and leaves the rule unanalyzed.</summary>
     public static void Analyze(CleanRule r, IReadOnlyList<string> ignore, CancellationToken ct = default)
     {
+        if (r.Analyzed) r.Analyzed = false;
+        ct.ThrowIfCancellationRequested();
         Walk(r, ignore, ct);
+        ct.ThrowIfCancellationRequested();
         r.Analyzed = true;
     }
 
@@ -488,46 +561,91 @@ public static partial class Winapp2
         }
         if (r.ComponentStore)
         {
-            try { (r.Size, r.Count) = ParseComponentStore(Dism("/AnalyzeComponentStore", ct)); }
-            catch (IOException) { (r.Size, r.Count) = (0, 0); }
+            (r.Size, r.Count) = ParseComponentStore(Dism("/AnalyzeComponentStore", ct));
             return;
         }
 
         var excl = ExcludeRegexes(r);
+        bool Excluded(string path)
+        {
+            foreach (var regex in excl)
+                if (regex.IsMatch(path)) return true;
+            return Ignored(path, ignore);
+        }
+        var safe = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var files = new List<Leftover>();
+        var found = new List<Leftover>();
         var dirs = new List<Leftover>();
+        long bytes = 0;
         foreach (var fk in r.Files)
-            foreach (var dir in ExpandVars(fk.Dir).SelectMany(d => Glob(d)))
+        {
+            // Temp\*|...|REMOVESELF is common. One walk below Temp avoids opening every top-level
+            // directory twice. Only those child directories are candidates for removal, never Temp.
+            var childrenOnly = fk.RemoveSelf && fk.Dir.EndsWith(@"\*", StringComparison.Ordinal);
+            var root = childrenOnly ? fk.Dir[..^2] : fk.Dir;
+            foreach (var dir in ExpandVars(root).SelectMany(d => Glob(d, ct: ct)))
             {
-                List<FileInfo> list;
-                try { list = new DirectoryInfo(dir).EnumerateFiles("*", fk.Recurse || fk.RemoveSelf ? Deep : Shallow)
-                        .Select(f => { ct.ThrowIfCancellationRequested(); return f; }).ToList(); }
-                catch (Exception e) when (e is not OperationCanceledException) { continue; }
-                foreach (var f in list)
-                    if (fk.Patterns.Any(p => FileSystemName.MatchesSimpleExpression(p, f.Name))
-                        && !excl.Any(x => x.IsMatch(f.FullName)) && !ignore.Any(i => Leftovers.IsSameOrInside(f.FullName, i))
-                        && seen.Add(f.FullName))
-                        files.Add(new Leftover { Kind = "Файл", Path = f.FullName, Size = f.Length }); // i18n: keep
-                if (fk.RemoveSelf && !IsRoot(dir) && !ignore.Any(i => Leftovers.IsSameOrInside(dir, i)) && seen.Add(dir))
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (Ignored(dir, ignore) || !IsPlainDirectory(dir, safe)) continue;
+                    // Match against the directory entry. Allocate paths only for matching files and use
+                    // the length returned by the same enumeration, without creating a FileInfo per entry.
+                    var entries = new FileSystemEnumerable<(string Path, long Size, bool Folder)>(dir,
+                        (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.Length, entry.IsDirectory), fk.Recurse || fk.RemoveSelf ? Deep : Shallow)
+                    {
+                        ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (childrenOnly && entry.Directory.Length == entry.RootDirectory.Length) return entry.IsDirectory;
+                            return !entry.IsDirectory && Matches(fk.Patterns, entry.FileName);
+                        },
+                        ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            return ignore.Count == 0 || !Ignored(entry.ToFullPath(), ignore);
+                        }
+                    };
+                    foreach (var (path, size, folder) in entries)
+                    {
+                        if (folder)
+                        {
+                            if (!IsRoot(path) && !Ignored(path, ignore) && seen.Add(path))
+                                dirs.Add(new Leftover { Kind = "Папка", Path = path }); // i18n: keep
+                            continue;
+                        }
+                        if (Excluded(path) || !seen.Add(path)) continue;
+                        found.Add(new Leftover { Kind = "Файл", Path = path, Size = size }); // i18n: keep
+                        bytes += size;
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { continue; }
+                if (fk.RemoveSelf && !childrenOnly && !IsRoot(dir) && seen.Add(dir))
                     dirs.Add(new Leftover { Kind = "Папка", Path = dir }); // i18n: keep
             }
+        }
 
-        var regs = new List<Leftover>();
+        long count = found.Count;
+        found.AddRange(dirs);
         foreach (var rk in r.RegKeys)
         {
+            ct.ThrowIfCancellationRequested();
             var p = rk.Split('|');
             var key = Reg.Normalize(p[0]);
             if (p.Length > 1 && p[1] != "")
             {
-                if (Reg.Read(key, p[1]) != null) regs.Add(new Leftover { Kind = "Значение реестра", Path = key, ValueName = p[1] }); // i18n: keep
+                if (Reg.Read(key, p[1]) == null) continue;
+                found.Add(new Leftover { Kind = "Значение реестра", Path = key, ValueName = p[1] }); // i18n: keep
             }
-            else if (Reg.Exists(key)) regs.Add(new Leftover { Kind = "Ключ реестра", Path = key }); // i18n: keep
+            else if (Reg.Exists(key)) found.Add(new Leftover { Kind = "Ключ реестра", Path = key }); // i18n: keep
+            else continue;
+            count++;
         }
 
-        r.Found = files.Concat(dirs).Concat(regs).ToList();
-        r.Count = files.Count + regs.Count;
-        r.Size = files.Sum(f => f.Size);
+        r.Found = found;
+        r.IgnoredPaths = ignore.ToArray();
+        r.Count = count;
+        r.Size = bytes;
     }
 
     /// <summary>Deletes checked items of analyzed rules. Files are deleted for good (it's junk); registry goes through undo.</summary>
@@ -537,8 +655,10 @@ public static partial class Winapp2
         var failed = 0;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var specials = new HashSet<(bool, bool)>();
+        var current = LoadIgnore();
         foreach (var r in rules)
         {
+            if (!r.Analyzed) continue;
             if ((r.RecycleBin || r.ComponentStore) && !specials.Add((r.RecycleBin, r.ComponentStore))) continue;
             if (r.RecycleBin)
             {
@@ -549,22 +669,27 @@ public static partial class Winapp2
             {
                 var drive = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory)!);
                 var before = drive.AvailableFreeSpace;
-                try { Dism("/StartComponentCleanup"); } catch (IOException) { failed++; }
+                Dism("/StartComponentCleanup");
                 freed += Math.Max(0, drive.AvailableFreeSpace - before);
                 r.Analyzed = false;
                 continue;
             }
-            // files in parallel (thousands of small deletes are latency-bound), then folders and registry in order
-            var files = r.Found.Where(l => l.Checked && l.Kind == "Файл" && seen.Add(ObjectId(l))).ToList(); // i18n: keep
+            // Keep exclusions from the preview, and honor any added before confirmation.
+            var ignore = r.IgnoredPaths.Concat(current).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var files = r.Found.Where(l => l.Checked && l.Kind == "Файл" && !Ignored(l.Path, ignore) && seen.Add(ObjectId(l))).ToList(); // i18n: keep
+            // A profile may have been redirected since the scan. Validate parents again per worker.
+            using var safe = new ThreadLocal<HashSet<string>>(() => new(StringComparer.OrdinalIgnoreCase));
             Parallel.ForEach(files, l =>
             {
                 try
                 {
-                    if (Protect.IsProtectedPath(l.Path)) { Interlocked.Increment(ref failed); return; }
-                    if (!File.Exists(l.Path)) return; // another process may have removed it since analysis
+                    if (Protect.IsProtectedPath(l.Path) || !IsPlainDirectory(Path.GetDirectoryName(l.Path)!, safe.Value)
+                        || (File.GetAttributes(l.Path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                    { Interlocked.Increment(ref failed); return; }
                     Remove(l.Path, r.Force);
                     Interlocked.Add(ref freed, l.Size);
                 }
+                catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { } // already removed
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Interlocked.Increment(ref failed); }
             });
             foreach (var l in r.Found.Where(l => l.Checked && l.Kind != "Файл" && seen.Add(ObjectId(l)))) // i18n: keep
@@ -573,7 +698,9 @@ public static partial class Winapp2
                 {
                     switch (l.Kind)
                     {
-                        case "Папка": DeleteEmptyTree(l.Path, r.Force); break; // i18n: keep
+                        case "Папка": // i18n: keep
+                            if (Directory.Exists(l.Path) && IsPlainDirectory(l.Path)) DeleteEmptyTree(l.Path, r.Force, ignore);
+                            break;
                         case "Ключ реестра": tx.DeleteKey(l.Path); break; // i18n: keep
                         case "Значение реестра": tx.DeleteValue(l.Path, l.ValueName!); break; // i18n: keep
                     }
@@ -587,14 +714,14 @@ public static partial class Winapp2
     }
 
     /// <summary>Removes empty folders bottom-up; anything still holding a file (locked, excluded, unticked) stays.</summary>
-    static void DeleteEmptyTree(string dir, bool force)
+    static void DeleteEmptyTree(string dir, bool force, IReadOnlyList<string> ignore)
     {
-        if (!Directory.Exists(dir)) return;
-        foreach (var sub in Directory.EnumerateDirectories(dir, "*", Shallow)) DeleteEmptyTree(sub, force);
+        if (Ignored(dir, ignore)) return;
+        foreach (var sub in Directory.EnumerateDirectories(dir, "*", Shallow)) DeleteEmptyTree(sub, force, ignore);
         // Shallow skips junctions, so their targets are never walked; Force rules drop the links themselves
         if (force)
             foreach (var link in new DirectoryInfo(dir).EnumerateDirectories().Where(d => d.Attributes.HasFlag(FileAttributes.ReparsePoint)))
-                Remove(link.FullName, true);
+                if (!Ignored(link.FullName, ignore)) Remove(link.FullName, true);
         if (!Protect.IsProtectedPath(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Remove(dir, force);
     }
 
@@ -636,7 +763,7 @@ public static partial class Winapp2
         return p.ExitCode == 0 ? output : throw new IOException(L.T($"DISM {op}: код {p.ExitCode}\n{output.Trim()}"));
     }
 
-    /// <summary>AnalyzeComponentStore report: "Backups and Disabled Features" is what cleanup can reclaim.</summary>
+    /// <summary>DISM reports backup overhead and a reclaimable package count, not the exact bytes cleanup will free.</summary>
     public static (long Size, long Count) ParseComponentStore(string text)
     {
         static string? Field(string text, string name) => Regex.Match(text, "^\\s*" + name + "\\s*:\\s*(.+?)\\s*$", RegexOptions.Multiline) is { Success: true } m ? m.Groups[1].Value : null;

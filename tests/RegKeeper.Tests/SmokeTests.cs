@@ -62,6 +62,7 @@ public class SmokeTests
                 ShowSearch(views.OfType<RegSearchView>().Single());
                 ShowSnapshots(views.OfType<SnapshotsView>().Single());
                 ShowTweaks(views.OfType<TweaksView>().Single());
+                DiskCleanupLayout(win, nav, views);
                 UpdateToastComesBack(win, $"{theme} {lang}");
                 CancelPillStops(win, (UserControl)host.Content,$"{theme} {lang}");
                 SnapLayoutsHitTest(win);
@@ -140,6 +141,37 @@ public class SmokeTests
         for (var i = 0; i < views.Count; i++) { nav.SelectedIndex = i; Pump(); Visual(views[i]); }
         foreach (NavItem n in nav.Items) Check(n.Title, "Nav");
         return found;
+    }
+
+    static void DiskCleanupLayout(MainWindow win, ListBox nav, List<UserControl> views)
+    {
+        var view = views.OfType<DiskCleanupView>().Single();
+        var old = (win.Width, win.Height, nav.SelectedIndex);
+        var browser = T<RadioButton>(view, "BrowserTab");
+        var windows = ((WrapPanel)browser.Parent).Children.OfType<RadioButton>().Single(b => (string)b.Tag == "windows");
+        var special = T<Button>(view, "ComponentsBtn");
+        try
+        {
+            nav.SelectedIndex = views.IndexOf(view);
+            Pump();
+            Assert.False(special.IsVisible);
+            var rules = T<ItemsControl>(view, "Tiles").Items.Cast<CleanGroup>().SelectMany(g => g.Items).ToList();
+            Assert.NotEmpty(rules);
+            Assert.DoesNotContain(rules, r => r.ComponentStore);
+            windows.IsChecked = true;
+            win.Width = win.MinWidth;
+            win.Height = win.MinHeight;
+            Pump();
+            Assert.True(special.IsVisible && special.IsEnabled);
+            Assert.True(T<ScrollViewer>(view, "RuleScroll").ActualHeight >= 100);
+            Assert.True(T<TextBox>(view, "Search").ActualWidth >= 140);
+        }
+        finally
+        {
+            browser.IsChecked = true;
+            (win.Width, win.Height, nav.SelectedIndex) = old;
+            Pump();
+        }
     }
 
     /// <summary>B9: a key created after its parent was loaded (copy target) must get selected, not its parent.</summary>

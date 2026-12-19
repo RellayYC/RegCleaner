@@ -6,23 +6,30 @@
         <!-- header: title and description; analysis and cleaning on the right -->
         <DockPanel DockPanel.Dock="Top">
             <StackPanel x:Name="Actions" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
-                <Button Content="Анализ всего" Click="AnalyzeAll_Click" ToolTip="Посчитать все правила, и неотмеченные тоже"/>
+                <Button Content="Анализ всего" Click="AnalyzeAll_Click" ToolTip="Проверить все правила, включая неотмеченные. DISM запускается отдельно."/>
                 <Button Content="Анализ" Click="Analyze_Click" ToolTip="Посчитать, что найдут отмеченные правила"/>
                 <Button x:Name="CleanBtn" Content="Очистить" Style="{StaticResource DangerSolid}" Margin="0" Click="Clean_Click"/>
             </StackPanel>
             <StackPanel>
                 <TextBlock Text="Очистка диска" Style="{StaticResource Title}"/>
-                <TextBlock Style="{StaticResource Lead}" Text="Встроенные пункты Windows плюс база winapp2.ini (CC-BY-SA, проект Winapp2). Показаны только правила для программ, найденных на этом ПК. Сначала анализ, потом очистка."/>
+                <TextBlock x:Name="Description" Style="{StaticResource Lead}" Text="Встроенные правила и база winapp2.ini (CC BY-SA, Winapp2). Долгая проверка компонентов Windows (DISM) запускается отдельно на вкладке «Windows»."/>
                 <TextBlock x:Name="Status" Style="{StaticResource DangerText}" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed" Text="База winapp2.ini не загружена. Скачайте её в меню «⋯»."/>
             </StackPanel>
         </DockPanel>
         <!-- hero: what the ticked rules found, then the same split by the three tabs -->
-        <ContentControl DockPanel.Dock="Top" Style="{StaticResource Card}" Margin="0,18,0,0" Padding="22,18">
+        <StackPanel x:Name="CompactSummary" DockPanel.Dock="Top" Orientation="Horizontal" Visibility="Collapsed" Margin="0,12,0,0">
+            <TextBlock Text="Можно освободить" VerticalAlignment="Center"/>
+            <TextBlock Text="{Binding Text, ElementName=FreeText}" Margin="8,0,18,0" FontSize="20" FontWeight="Bold" VerticalAlignment="Center"/>
+            <TextBlock Text="{Binding Text, ElementName=FreeHint}" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+        </StackPanel>
+        <ContentControl x:Name="Overview" DockPanel.Dock="Top" Style="{StaticResource Card}" Margin="0,18,0,0" Padding="22,18">
             <DockPanel>
-                <StackPanel DockPanel.Dock="Left" VerticalAlignment="Center" MinWidth="230" Margin="0,0,24,0">
+                <StackPanel x:Name="TotalPanel" DockPanel.Dock="Left" VerticalAlignment="Center" Width="250" Margin="0,0,18,0">
                     <TextBlock Text="Можно освободить" Style="{StaticResource Caption}"/>
-                    <TextBlock x:Name="FreeText" Text="-" FontFamily="{StaticResource DisplayFont}" FontSize="52" FontWeight="Bold"/>
-                    <TextBlock x:Name="FreeHint" Style="{StaticResource Caption}"/>
+                    <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left">
+                        <TextBlock x:Name="FreeText" Text="-" FontFamily="{StaticResource DisplayFont}" FontSize="52" FontWeight="Bold"/>
+                    </Viewbox>
+                    <TextBlock x:Name="FreeHint" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
                 </StackPanel>
                 <ItemsControl x:Name="Tiles" Focusable="False">
                     <ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid Rows="1"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
@@ -35,7 +42,7 @@
                                     </Border>
                                     <TextBlock Text="{Binding Name}" Margin="0,10,0,0" Foreground="{DynamicResource MutedBrush}"/>
                                     <TextBlock Text="{Binding SizeText}" FontSize="17" FontWeight="Bold"/>
-                                    <TextBlock Text="{Binding Summary}" Style="{StaticResource Caption}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="{Binding Summary}" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>
                         </DataTemplate>
@@ -43,19 +50,15 @@
                 </ItemsControl>
             </DockPanel>
         </ContentControl>
-        <Border DockPanel.Dock="Top" Style="{StaticResource Segments}" Margin="0,18,0,0">
-            <WrapPanel>
-                <RadioButton x:Name="BrowserTab" Content="Браузер" Tag="browser" GroupName="DiskTabs" Style="{StaticResource Segment}" Checked="Kind_Checked"/>
-                <RadioButton Content="Игры" Tag="games" GroupName="DiskTabs" Style="{StaticResource Segment}" Checked="Kind_Checked"/>
-                <RadioButton Content="Windows" Tag="windows" GroupName="DiskTabs" Style="{StaticResource Segment}" Checked="Kind_Checked"/>
-            </WrapPanel>
-        </Border>
-        <ScrollViewer DockPanel.Dock="Top" MaxHeight="120" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,12,0,0" Focusable="False">
-            <WrapPanel x:Name="Subtabs"/>
-        </ScrollViewer>
-        <!-- search; bulk ticks and the database under "⋯" -->
-        <DockPanel DockPanel.Dock="Top" Margin="0,18,0,12">
-            <Button DockPanel.Dock="Right" Style="{StaticResource More}" Margin="0">
+        <DockPanel DockPanel.Dock="Top" Margin="0,16,0,0">
+            <Border DockPanel.Dock="Left" Style="{StaticResource Segments}" Margin="0,0,12,0">
+                <WrapPanel>
+                    <RadioButton x:Name="BrowserTab" Content="Браузер" Tag="browser" GroupName="DiskTabs" Style="{StaticResource Segment}" Checked="Kind_Checked"/>
+                    <RadioButton Content="Игры" Tag="games" GroupName="DiskTabs" Style="{StaticResource Segment}" Checked="Kind_Checked"/>
+                    <RadioButton Content="Windows" Tag="windows" GroupName="DiskTabs" Style="{StaticResource Segment}" Checked="Kind_Checked"/>
+                </WrapPanel>
+            </Border>
+            <Button DockPanel.Dock="Right" Style="{StaticResource More}" Margin="0" IsEnabled="{Binding ElementName=Actions, Path=IsEnabled}">
                 <Button.ContextMenu>
                     <ContextMenu>
                         <MenuItem Header="Отметить видимые" Tag="&#xE73A;" Click="All_Click"/>
@@ -66,12 +69,20 @@
                     </ContextMenu>
                 </Button.ContextMenu>
             </Button>
-            <TextBox x:Name="Search" Style="{StaticResource SearchBox}" Width="290" HorizontalAlignment="Left" TextChanged="Search_TextChanged" ToolTip="Поиск внутри выбранной вкладки"/>
+            <Button x:Name="ComponentsBtn" DockPanel.Dock="Right" Visibility="Collapsed"
+                    IsEnabled="{Binding ElementName=Actions, Path=IsEnabled}" Click="Components_Click"
+                    Content="Компоненты (DISM)…" ToolTip="Проверить устаревшие компоненты обновлений. Это может занять несколько минут."/>
+            <TextBox x:Name="Search" Style="{StaticResource SearchBox}" Width="290" HorizontalAlignment="Left"
+                     Margin="0,0,12,0" TextChanged="Search_TextChanged" ToolTip="Поиск правил"/>
         </DockPanel>
+        <ScrollViewer x:Name="CategoryScroll" DockPanel.Dock="Top" MaxHeight="108" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,12,0,6" Focusable="False">
+            <WrapPanel x:Name="Subtabs"/>
+        </ScrollViewer>
         <Grid>
+            <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <ScrollViewer x:Name="RuleScroll" VerticalScrollBarVisibility="Auto" Focusable="False">
                 <!-- a card per group: a tri-state tick, the rules in two columns, folded until opened -->
-                <ItemsControl x:Name="Groups" Focusable="False" Margin="0,0,0,90">
+                <ItemsControl x:Name="Groups" Focusable="False">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
                             <ContentControl Style="{StaticResource Card}" Padding="0" Margin="0,0,0,12">
@@ -88,7 +99,7 @@
                                         </StackPanel>
                                     </DockPanel>
                                     <!-- two independent columns, so a long warning only makes its own row taller -->
-                                    <Grid x:Name="rules" Margin="8,0,8,10" Visibility="Collapsed">
+                                    <Grid x:Name="rules" Margin="8,0,8,10" Visibility="Collapsed" SizeChanged="Columns_Changed">
                                         <Grid.Resources>
                                             <DataTemplate x:Key="Rule">
                                                 <DockPanel Margin="10,8">
@@ -98,7 +109,7 @@
                                                     <Button x:Name="size" DockPanel.Dock="Right" Style="{StaticResource Ghost}" Content="{Binding SizeText}" VerticalAlignment="Top" Margin="0"
                                                             Click="Details_Click" rk:L.Tip="Найденные файлы этого правила, можно снять галочки"/>
                                                     <StackPanel Margin="0,1,0,0">
-                                                        <TextBlock Text="{Binding Name}" FontWeight="Medium" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Text="{Binding Name}" FontWeight="Medium" TextWrapping="Wrap"/>
                                                         <TextBlock Text="{Binding Category}" Style="{StaticResource Caption}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
                                                         <!-- a warning is never cut -->
                                                         <TextBlock x:Name="warn" Text="{Binding Warning}" Style="{StaticResource DangerText}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0"/>
@@ -110,6 +121,7 @@
                                                 </DataTemplate.Triggers>
                                             </DataTemplate>
                                         </Grid.Resources>
+                                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                                         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
                                         <ItemsControl ItemsSource="{Binding Left}" ItemTemplate="{StaticResource Rule}" Focusable="False"/>
                                         <ItemsControl Grid.Column="1" ItemsSource="{Binding Right}" ItemTemplate="{StaticResource Rule}" Focusable="False"/>
@@ -128,7 +140,7 @@
             </ScrollViewer>
             <TextBlock Style="{StaticResource GridEmpty}" Tag="{Binding ElementName=Groups}" Text="В этой вкладке нет правил. Измените запрос или выберите другую вкладку."/>
             <!-- ticked rules: the summary, untick, cleaning after the rule -->
-            <ContentControl x:Name="Bar" Style="{StaticResource SelectionBar}" Visibility="Collapsed">
+            <ContentControl x:Name="Bar" Grid.Row="1" Style="{StaticResource SelectionBar}" Margin="0,10,0,12" Visibility="Collapsed">
                 <StackPanel Orientation="Horizontal">
                     <StackPanel VerticalAlignment="Center" Margin="0,0,18,0">
                         <TextBlock x:Name="BarText" Style="{StaticResource BarCount}" Margin="0"/>

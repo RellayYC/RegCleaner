@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using RegKeeper.Core;
 
 namespace RegKeeper.Modules;
@@ -33,6 +34,10 @@ public partial class DiskCleanupView : UserControl
     List<CleanRule> _all = new();
     List<CleanRule> _visible = new();
     List<CleanGroup> _groups = new();
+    List<CleanGroup> _tiles = new();
+    CleanRule? _components;
+    long? _free;
+    string? _activity;
     string _kind = "browser";
     readonly Dictionary<string, string> _subcategories = new();
     readonly Action _bar;
@@ -43,14 +48,43 @@ public partial class DiskCleanupView : UserControl
         L.Apply(this);
         BrowserTab.IsChecked = true;
         _bar = Ui.Bar(Groups, Bar, BarText, () => _all.Count(r => r.Checked),
-                      n => L.T($"Отмечено: {n}") + (Found() is { } f ? " · " + Sys.Size(f) : ""));
-        Loaded += async (_, _) => { if (_all.Count == 0) await Reload(); };
+                      n => L.T($"Отмечено: {n}") + (_free is { } f ? " · " + Sys.Size(f) : ""));
+        SizeChanged += (_, e) =>
+        {
+            // Reserve a usable viewport for rules and their warnings even at the minimum window height.
+            var compact = e.NewSize.Height < 650;
+            var narrow = e.NewSize.Width < 880;
+            Description.Visibility = compact || narrow ? Visibility.Collapsed : Visibility.Visible;
+            Overview.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            CompactSummary.Visibility = compact ? Visibility.Visible : Visibility.Collapsed;
+            CategoryScroll.MaxHeight = compact ? 72 : 108;
+            TotalPanel.Width = narrow ? 170 : 250;
+            Search.Width = narrow ? 170 : 290;
+        };
+        Loaded += async (_, _) => { if (_all.Count == 0 && IsEnabled) await Reload(); };
+    }
+
+    void Columns_Changed(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.WidthChanged) return;
+        var columns = (Grid)sender;
+        var stack = e.NewSize.Width < 830;
+        Grid.SetColumnSpan(columns.Children[0], stack ? 2 : 1);
+        Grid.SetColumnSpan(columns.Children[1], stack ? 2 : 1);
+        Grid.SetColumn(columns.Children[1], stack ? 0 : 1);
+        Grid.SetRow(columns.Children[1], stack ? 1 : 0);
     }
 
     async Task Reload() => await Ui.Busy(this, async () =>
     {
-        _all = await Task.Run(Winapp2.Load);
+        var catalog = await Task.Run(Winapp2.Load);
+        // DISM can take minutes. Keep it outside every bulk action, even with a tick from an older version.
+        _components = catalog.First(r => r.ComponentStore);
+        _all = catalog.Where(r => !r.ComponentStore).ToList();
+        _tiles = Kinds.Select(k => new CleanGroup { Name = k.Name, Glyph = k.Glyph, Items = _all.Where(r => Kind(r) == k.Id).ToList() }).ToList();
+        Tiles.ItemsSource = _tiles;
         ApplyFilter();
+        UpdateStatus();
         Status.Visibility = File.Exists(Winapp2.IniPath) ? Visibility.Collapsed : Visibility.Visible;
     });
 
@@ -65,11 +99,12 @@ public partial class DiskCleanupView : UserControl
     internal static string Subcategory(CleanRule r)
     {
         if (Kind(r) != "windows") return r.Product.Length > 0 ? r.Product : r.Name;
+        if (r.Category == L.T("Разработка") || r.Category == L.T("Приложения")) return r.Category;
         if (r.ComponentStore || r.Key.Contains("Windows Update", StringComparison.OrdinalIgnoreCase)
             || r.Key is "Предыдущая версия Windows (Windows.old)" or "Загрузки Windows Update" or "Кэш оптимизации доставки" or "Журналы оркестратора обновлений") return L.T("Обновления Windows"); // i18n: keep (stable rule keys)
         if (r.RecycleBin) return L.T("Корзина");
         if (r.Key.Contains("временные файлы", StringComparison.OrdinalIgnoreCase)) return L.T("Временные файлы"); // i18n: keep
-        if (r.Key is "Дампы памяти" or "Отчёты об ошибках Windows" or "Дампы ядра LiveKernelReports") return L.T("Ошибки и отчёты"); // i18n: keep
+        if (r.Key is "Дампы памяти" or "Отчёты об ошибках Windows" or "Дампы ядра LiveKernelReports" or "Временные отчёты об ошибках Windows") return L.T("Ошибки и отчёты"); // i18n: keep
         if (r.Key.Contains("журналы", StringComparison.OrdinalIgnoreCase) || r.Key is "Диагностические трассы Windows" or "Отчёты производительности Windows") return L.T("Журналы и диагностика"); // i18n: keep
         if (r.Key.Contains("кэш", StringComparison.OrdinalIgnoreCase)) return L.T("Кэш Windows"); // i18n: keep
         return r.Category == L.T("Windows") ? L.T("Система") : r.Category;
@@ -107,12 +142,12 @@ public partial class DiskCleanupView : UserControl
         }).ToList();
         Groups.ItemsSource = _groups;
         RuleScroll.ScrollToTop();
-        UpdateStatus();
     }
 
     void Kind_Checked(object s, RoutedEventArgs e)
     {
         _kind = (string)((FrameworkElement)s).Tag;
+        ComponentsBtn.Visibility = _kind == "windows" ? Visibility.Visible : Visibility.Collapsed;
         ApplyFilter();
     }
 
@@ -125,17 +160,15 @@ public partial class DiskCleanupView : UserControl
             || (r.Name + " " + r.Category + " " + category).Contains(q, StringComparison.OrdinalIgnoreCase))).ToList());
     }
 
-    long? Found() => _all.Any(r => r.Analyzed) ? Winapp2.Totals(_all.Where(r => r.Checked)).Size : null;
-
     void UpdateStatus()
     {
-        var free = Found();
+        var free = _free = _all.Any(r => r.Analyzed) ? Winapp2.Totals(_all.Where(r => r.Checked)).Size : null;
         FreeText.Text = free is { } f ? Sys.Size(f) : "-";
-        FreeHint.Text = free == null ? L.T("Размер появится после анализа") : L.T($"По отмеченным правилам: {_all.Count(r => r.Checked)}");
+        FreeHint.Text = _activity ?? (free == null ? L.T("Размер появится после анализа") : L.T($"По отмеченным правилам: {_all.Count(r => r.Checked)}"));
         CleanBtn.Content = free is > 0 ? L.T($"Очистить {Sys.Size(free.Value)}") : L.T("Очистить");
-        Tiles.ItemsSource = Kinds.Select(k => new CleanGroup { Name = k.Name, Glyph = k.Glyph, Items = _all.Where(r => Kind(r) == k.Id).ToList() }).ToList();
+        foreach (var tile in _tiles) tile.Raise();
         _bar?.Invoke();
-        if (free == null) return;
+        if (free == null || _activity != null) return;
         // the sidebar counter and the Windows Apps "can be freed" card read this
         Microsoft.Win32.Registry.SetValue(MainWindow.Key, "LastFreeable", free.Value.ToString());
         MainWindow.SetBadge(typeof(DiskCleanupView), free > 0 ? Sys.Size(free.Value) : null);
@@ -169,42 +202,81 @@ public partial class DiskCleanupView : UserControl
     /// Only the action buttons wait (Actions disabled): the list, the search and the other tabs stay usable.
     /// Each rule shows its size as soon as its own walk ends.
     /// </summary>
-    async Task Analyze(List<CleanRule> rules)
+    async Task<bool> Analyze(List<CleanRule> rules)
     {
         Winapp2.SaveChecked(_all);
-        foreach (var r in rules) r.Scanning = true;
-        // rows update themselves; the sums and the hero redraw once per idle moment, not once per rule
-        var pending = 0;
-        void Done()
+        if (rules.Count == 0) return true;
+        foreach (var r in rules)
         {
-            if (Interlocked.Exchange(ref pending, 1) == 0)
-                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () => { pending = 0; Refresh(); });
+            r.Analyzed = false;
+            r.Scanning = true;
         }
-        // Cancel (Esc or the pill) stops the walks under way too, DISM included; every unfinished rule stays unanalyzed.
-        // DISM first (minutes), and no chunking: one big folder must not hold back the rules queued behind it.
-        await Ui.Busy(Actions, ct => Task.Run(() =>
+        // Rows publish their own sizes. Bound the work on the dispatcher even on very large catalogs.
+        var completed = 0;
+        var shown = 0;
+        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
+        timer.Tick += (_, _) =>
         {
-            var ignore = Winapp2.LoadIgnore();
-            var queue = System.Collections.Concurrent.Partitioner.Create(rules.OrderByDescending(r => r.ComponentStore), System.Collections.Concurrent.EnumerablePartitionerOptions.NoBuffering);
-            Parallel.ForEach(queue, new ParallelOptions { CancellationToken = ct }, r =>
-            {
-                try { Winapp2.Analyze(r, ignore, ct); }
-                catch (OperationCanceledException) { return; }
-                Done();
-            });
-        }));
-        foreach (var r in rules) r.Scanning = false;
+            var done = Volatile.Read(ref completed);
+            if (shown == done) return;
+            shown = done;
+            _activity = L.T($"Проверено {done} из {rules.Count}");
+            Refresh();
+        };
+        _activity = L.T("Идёт анализ…");
         Refresh();
+        timer.Start();
+        try
+        {
+            return await Ui.Busy(Actions, ct => Task.Run(() =>
+            {
+                var ignore = Winapp2.LoadIgnore();
+                var queue = System.Collections.Concurrent.Partitioner.Create(rules, System.Collections.Concurrent.EnumerablePartitionerOptions.NoBuffering);
+                Parallel.ForEach(queue, new ParallelOptions { CancellationToken = ct }, r =>
+                {
+                    Winapp2.Analyze(r, ignore, ct);
+                    Interlocked.Increment(ref completed);
+                });
+            }, ct));
+        }
+        finally
+        {
+            timer.Stop();
+            _activity = null;
+            foreach (var r in rules) r.Scanning = false;
+            Refresh();
+        }
     }
 
     async void Analyze_Click(object s, RoutedEventArgs e) { if (Actions.IsEnabled) await Analyze(_all.Where(r => r.Checked).ToList()); }
-    // DISM takes minutes and would hold the buttons: it joins "all" only when ticked
-    async void AnalyzeAll_Click(object s, RoutedEventArgs e) { if (Actions.IsEnabled) await Analyze(_all.Where(r => !r.ComponentStore || r.Checked).ToList()); }
+    async void AnalyzeAll_Click(object s, RoutedEventArgs e) { if (Actions.IsEnabled) await Analyze(_all); }
+
+    async void Components_Click(object s, RoutedEventArgs e)
+    {
+        if (!Actions.IsEnabled || _components is not { } rule) return;
+        _activity = L.T("DISM проверяет компоненты…");
+        FreeHint.Text = _activity;
+        try
+        {
+            if (!await Ui.Busy(Actions, ct => Task.Run(() => Winapp2.Analyze(rule, [], ct), ct))) return;
+            if (rule.Count == 0) { Ui.Info(L.T("Устаревших компонентов Windows не найдено.")); return; }
+            // DISM's backup size includes disabled features. It is not a promise of reclaimable space.
+            if (!Ui.Confirm(L.T("DISM нашёл устаревшие компоненты Windows. Очистить их?\n\nОчистка может занять несколько минут. Остановить её после запуска нельзя."))) return;
+            _activity = L.T("DISM очищает компоненты…");
+            FreeHint.Text = _activity;
+            await CleanRules([rule]);
+        }
+        finally
+        {
+            _activity = null;
+            UpdateStatus();
+        }
+    }
 
     async void Clean_Click(object s, RoutedEventArgs e)
     {
         if (!Actions.IsEnabled) return; // the dock's button while a run goes
-        if (_all.Where(r => r.Checked && !r.Analyzed).ToList() is { Count: > 0 } fresh) await Analyze(fresh);
+        if (_all.Where(r => r.Checked && !r.Analyzed).ToList() is { Count: > 0 } fresh && !await Analyze(fresh)) return;
         var rules = _all.Where(r => r.Checked && r.Analyzed && r.Count > 0).ToList();
         if (rules.Count == 0) { Ui.Info(L.T("Нечего удалять.")); return; }
         var warn = rules.Where(r => r.Warning != null).Select(r => $"• {r.Name}: {r.Warning}").ToList();
@@ -212,13 +284,19 @@ public partial class DiskCleanupView : UserControl
         if (!Ui.Confirm(L.T($"Удалить {totals.Count} объектов ({Sys.Size(totals.Size)}) по {rules.Count} правилам?\n") +
                         L.T("Файлы удаляются без корзины.") + (warn.Count > 0 ? L.T("\n\nВнимание:\n") + string.Join("\n", warn) : ""))) return;
 
-        (long Freed, int Failed) res = default;
+        await CleanRules(rules);
+    }
+
+    async Task CleanRules(List<CleanRule> rules)
+    {
+        (long Freed, int Failed)? result = null;
         await Ui.Busy(Actions, () => Task.Run(() =>
         {
             using var tx = UndoTx.Begin(L.T("Очистка диска: ") + string.Join(", ", rules.Select(r => r.Name).Take(10)));
-            res = Winapp2.Clean(rules, tx);
+            result = Winapp2.Clean(rules, tx);
         }));
-        Ui.Info(L.T($"Освобождено: {Sys.Size(res.Freed)}") + (res.Failed > 0 ? L.T($"\nПропущено (заняты или нет доступа): {res.Failed}") : ""));
+        if (result is { } res)
+            Ui.Info(L.T($"Освобождено: {Sys.Size(res.Freed)}") + (res.Failed > 0 ? L.T($"\nПропущено (заняты или нет доступа): {res.Failed}") : ""));
         Refresh();
     }
 
